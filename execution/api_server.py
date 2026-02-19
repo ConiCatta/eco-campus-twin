@@ -7,12 +7,13 @@ import sys
 import os
 import random
 from typing import List, Optional
+import datetime
 
 # Ensure we can import local modules
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from data import eco_campus_twin
-from sensor_simulation import get_external_temperature, simulate_occupancy
+from sensor_simulation import simulate_occupancy, get_real_weather
 
 app = FastAPI(title="Eco Campus Twin API")
 
@@ -29,11 +30,9 @@ app.add_middleware(
 # app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
+
 class SimulationParams(BaseModel):
-    time_modifier: int = 0  # Hour offset or specific hour
-    force_empty: bool = False
-    use_manual_time: bool = False
-    manual_hour: int = 12
+    mode: str = "LIVE" # "LIVE" or "ECO"
 
 class RoomStatus(BaseModel):
     id: str
@@ -42,71 +41,89 @@ class RoomStatus(BaseModel):
     occupancy: int
     hvac_status: str
     reason: str
-    temperature: float = 22.0 # Internal temp simulation
+    temperature: float = 22.0
+
+class RealWeather(BaseModel):
+    city: str
+    temp: float
+    condition: str
 
 class DashboardData(BaseModel):
     external_temp: float
+    real_weather: Optional[RealWeather] = None
     total_energy: float
-    baseline_energy: float
+    baseline_energy: float 
     energy_saved: float
     saved_pct: float
-    co2_saved: float # Estimated 0.233 kg CO2 per kWh (using unit as kWh for simplicity)
-    cost_saved: float # Estimated 0.25 EUR per kWh
+    co2_saved: float 
+    cost_saved: float
     rooms: List[RoomStatus]
-    timestamp: str
+    timestamp: str 
 
 @app.post("/api/simulate", response_model=DashboardData)
-async def get_simulation_data(params: SimulationParams):
-    # 1. Determine Time
-    if params.use_manual_time:
-        current_hour = params.manual_hour
-    else:
-        import datetime
-        current_hour = datetime.datetime.now().hour
-
-    # 2. Get External Data
-    temp = get_external_temperature()
-    if temp is None:
-        temp = 22.0 # Fallback
-
-    # 3. Optimize & Calculate
-    total_rooms = len(eco_campus_twin["classrooms"])
-    baseline_energy = total_rooms * 1.0 # 1 Unit per room (e.g. 1 kWh)
-    current_energy = 0.0
+async def get_simulation_data(params: SimulationParams = SimulationParams()):
+    """
+    Returns Digital Twin status based on Mode (LIVE / ECO).
+    LIVE: Real Weather + Random/Real-Time Occupancy.
+    ECO: Real Weather + 0 Occupancy + HVAC OFF.
+    """
+    # 1. Logic Setup
+    is_eco_mode = params.mode == "ECO"
     
+    # 2. External Data (Real Weather)
+    weather_data = get_real_weather()
+    external_temp = weather_data["temp"]
+    
+    # 3. Simulate Rooms
+    current_energy = 0.0
+    baseline_energy = 0.0
     rooms_data = []
 
     for room in eco_campus_twin["classrooms"]:
-        # Occupancy Logic
-        if 8 <= current_hour < 20:
-            if params.force_empty:
-                occupancy = 0
-            else:
-                 # Deterministic seed based on room id + hour for stability in UI if needed, 
-                 # but random is fine for "live" feel.
-                occupancy = random.randint(int(room["capacity"] * 0.2), int(room["capacity"] * 0.9))
-        else:
-            occupancy = 0
-
-        # Special override if specific room shutdown logic was needed, but 'force_empty' covers global "Weekend/Empty" scenario
-        # If we wanted just Aula 1 empty like before:
-        # if room["id"] == "aula_01" and params.force_aula1_empty: ... 
-        # But requirements say "Switch betwen Full and Weekend/Empty".
+        # Occupancy
+        # In ECO mode, force empty. In LIVE, use simulation (randomized realistic)
+        # Note: input to simulate_occupancy matches sensor_simulation.py definition
+        occupancy = simulate_occupancy(room["capacity"], force_empty=is_eco_mode)
+            
+        # HVAC & Energy Logic
+        # Baseline: 1.0 kWh per room
+        room_baseline = 1.0 
         
-        # HVAC Logic
         hvac_status = "ON"
-        reason = "Standard Operation"
-        is_comfortable_outside = 18.0 <= temp <= 25.0
-
+        reason = "System Live"
+        room_energy = 1.0 
+        room_temp = 21.0
+        
         if occupancy == 0:
             hvac_status = "OFF"
-            reason = "Room Empty"
-        elif occupancy < 5 and is_comfortable_outside:
+            reason = "Eco-Save: Empty"
+            room_energy = 0.0
+            # Temp Logic: drifting towards external
+            if external_temp < 18:
+                room_temp = 18.0
+            elif external_temp > 26:
+                room_temp = 26.0
+            else:
+                room_temp = external_temp
+                
+        elif is_eco_mode:
+            # Explicit override
             hvac_status = "OFF"
-            reason = "Low Occ & Comfort Temp"
-        
-        if hvac_status == "ON":
-            current_energy += 1.0
+            reason = "ECO-MODE FORCED"
+            room_energy = 0.0
+            room_temp = 18.0 
+            
+        else:
+            # LIVE & Occupied
+            hvac_status = "ON"
+            reason = "Comfort Control"
+            # Optimization: 5% savings
+            savings_factor = 0.05
+            room_energy = room_baseline * (1.0 - savings_factor)
+            room_temp = 22.0 
+
+        current_energy += room_energy
+        baseline_energy += room_baseline
 
         rooms_data.append(RoomStatus(
             id=room["id"],
@@ -115,24 +132,21 @@ async def get_simulation_data(params: SimulationParams):
             occupancy=occupancy,
             hvac_status=hvac_status,
             reason=reason,
-            temperature=21.0 if hvac_status == "ON" else temp # Simple internal temp logic
+            temperature=round(room_temp, 1)
         ))
-
+    
+    # Calculate Totals
     saved_energy = baseline_energy - current_energy
     
-    # Estimates
-    co2_saved = saved_energy * 0.233 # kg
-    cost_saved = saved_energy * 0.25 # EUR
-
-    import datetime
     return DashboardData(
-        external_temp=temp,
-        total_energy=current_energy,
-        baseline_energy=baseline_energy,
-        energy_saved=saved_energy,
-        saved_pct=(saved_energy / baseline_energy * 100) if baseline_energy > 0 else 0,
-        co2_saved=round(co2_saved, 2),
-        cost_saved=round(cost_saved, 2),
+        external_temp=external_temp,
+        real_weather=RealWeather(**weather_data),
+        total_energy=round(current_energy, 2),
+        baseline_energy=round(baseline_energy, 2),
+        energy_saved=round(saved_energy, 2),
+        saved_pct=round((saved_energy / baseline_energy * 100) if baseline_energy > 0 else 0, 1),
+        co2_saved=round(saved_energy * 0.233, 2),
+        cost_saved=round(saved_energy * 0.25, 2),
         rooms=rooms_data,
         timestamp=datetime.datetime.now().strftime("%H:%M:%S")
     )
